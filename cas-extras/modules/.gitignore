@@ -1,0 +1,11 @@
+# 树外模块构建产物
+*.o
+*.ko
+*.mod
+*.mod.c
+*.order
+*.symvers
+Module.symvers
+modules.order
+.*.cmd
+.tmp_versions/

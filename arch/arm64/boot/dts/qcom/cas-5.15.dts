@@ -1,0 +1,785 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR BSD-3-Clause)
+/*
+ * Xiaomi Mi 10 Ultra (codename: cas) — SM8250 / kona
+ *
+ * 主线 Linux 5.15 板级设备树（M1 bring-up 版）
+ * 目标：UART 控制台 + UFS 根文件系统 + USB 备用 shell 能起来。
+ *
+ * 事实来源（全部实测，可复核）：
+ *   - 硬件清单：docs/01-stock-inventory.md（来自官方 dtbo entry_26 = cas overlay）
+ *   - 主线可用性：docs/05-mainline-verified.md（92 项对 5.15.148 源码取证）
+ *   - boot 头参数：kernel_addr 0x8000 / ramdisk_addr 0x1000000 / tags 0x100 /
+ *     dtb 0x1f00000 / page 4096 / hdr v2（tools/mkbootimg.py 已字节级复现 stock）
+ *
+ * 设计取舍：
+ *   - 不写 vendor 私有属性（mi,* / qcom,mdss-*-4.19 语义），一律用主线 binding。
+ *   - regulator 一律先建成 regulator-fixed（always-on）：电压由 ABL/RPMH 预置好，
+ *     内核只"认领"不"改写"，避免 M2 阶段把 RPMH 写错导致掉电。实测 cas 与主线
+ *     sm8250-mtp 用的是同一套 rail（UFS: vcc=ldoa17 / vccq=ldoa6 / vccq2=smpa4 /
+ *     PHY: vdda-phy=ldoa5 / vdda-pll=ldoa9），所以数值直接对齐 mtp。
+ *     等 M3/M4 真正需要动态调压时，再把对应 rail 换成 rpmh-regulators 实例。
+ *   - ramoops 地址需首次启动看 /proc/iomem 后填（见文件末尾 TODO）。
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+#include "sm8250.dtsi"
+#include "pm8150.dtsi"
+#include "pm8150b.dtsi"
+#include "pm8150l.dtsi"
+#include "pm8009.dtsi"
+
+/ {
+	model = "Xiaomi Mi 10 Ultra (cas)";
+	compatible = "xiaomi,cas", "qcom,sm8250";
+
+	/* ---- ABL 的 dtb 选择靠这两个属性 --------------------------------------
+	 * 实测（tools/dtb_dump.py 对原厂 dtb 段逐份回读）：
+	 *   #0  model "kona v2.1 SoC"  msm-id <0x164 0x20001>  board-id <0x00 0x00>
+	 *   #1  model "kona v2   SoC"  msm-id <0x164 0x20000>  board-id <0x00 0x00>
+	 *   #2  model "kona v1   SoC"  msm-id <0x164 0x10000>  board-id <0x00 0x00>
+	 *   #3  173 B rtic stub（qcom,rtic-id + MP_DATA）
+	 * 四份都**没有** qcom,pmic-id。
+	 *
+	 * → ABL 的匹配逻辑：base dtb 一律用 board-id <0x00 0x00> 做通配，靠 msm-id
+	 *   第二位（0x20001/0x20000/0x10000）精确匹配设备实际 SoC 修订号；板级差异
+	 *   全部交给 dtbo 分区里 board-id = <0x29 0x00> 的 cas overlay（entry 26）。
+	 *
+	 * 因此这里**必须照原厂写 <0x00 0x00>**。此前试过写 <0x29 0x00>（想让 ABL
+	 * 直接认板子），实测镜像被拒、4.8 s 退回 fastboot——写 0x29 会让 ABL 认为
+	 * base 已是板级 dtb，转而去叠 dtbo 里指向 /soc/... 的 overlay，而主线
+	 * 节点路径与 4.19 不同，叠加失败即拒启动。
+	 *
+	 * SoC 修订号无法在离线状态下确定（SM8250-AB 可能是 v2 也可能是 v2.1），
+	 * 所以打包时用 tools/mk_dtb_segment.py 把本 dtb 复制成 v2.1/v2/v1 三份
+	 * 拼成一个 dtb 段（与官方形态同构），让 ABL 自己挑。
+	 */
+	qcom,board-id = <0x00 0x00>;
+	qcom,msm-id = <0x164 0x20001>;	/* 占位：打包时由 mk_dtb_segment.py 改写 */
+
+	aliases {
+		/* 官方 cmdline: console=ttyMSM0,115200n8 → serial@988000
+		 * （dts\cas-merged.dts:30 aliases serial0 = qup_uart@988000） */
+		serial0 = &uart2;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		/* 保留官方 cmdline 的关键项：ttyMSM0 控制台 + A600000 DWC3 作为 usbcontroller。
+		 * bootloader（ABL）通常会用自己的 cmdline 覆盖这里，此项仅作兜底。
+		 * 注意：DTS 字符串不会像 C 那样拼接，必须写在一行里。
+		 *
+		 * 调试期要求（用户 2026-11-18）：
+		 *   日志必须可见 → console=tty0（屏幕）+ console=ttyMSM0（隐藏 UART，无害）
+		 *                   loglevel=4 keep_bootcon
+		 *   崩溃不自动重启 → panic=0（去掉官方 cmdline 的 reboot=panic_warm）
+		 *   固定地址便于对栈 → nokaslr
+		 * console= 的最后一个会成为 /dev/console（首选控制台），所以 tty0 放最后。 */
+		bootargs = "console=ttyMSM0,115200n8 console=tty0 earlycon loglevel=4 keep_bootcon panic=0 nokaslr fbcon=nodefer androidboot.hardware=qcom androidboot.usbcontroller=a600000.dwc3 androidboot.selinux=permissive swiotlb=2048";
+
+		/* ---- 屏幕日志（用户 2026-11-18 明确要求）--------------------------------
+		 * 原理：ABL 把开机 logo 画在 cont_splash_region@0x9c000000（35 MiB）里，
+		 * 并把 DPU 配成持续扫描输出这块内存 —— 所以内核哪怕早就死了，屏幕也一直
+		 * 停在 logo（用户看到的"卡在 logo"就是这个）。
+		 *
+		 * 做法：把这块内存声明成 simple-framebuffer，fbcon 就直接往上写字，
+		 * 于是所有 printk 都出现在屏幕上，完全不需要 UART、不需要显示驱动、
+		 * 不需要 DPU/DSI 初始化。
+		 *
+		 * 为什么必须是 fbdev 的 simplefb 而不是 DRM 的 simpledrm：
+		 *   drivers/video/fbdev/simplefb.c:558-568 simplefb_init()（fs_initcall）
+		 *   会显式遍历 /chosen 的子节点并 of_platform_device_create()；
+		 *   而 DRM_SIMPLEDRM 只匹配 platform device，不解析 /chosen，
+		 *   走 of_platform_default_populate() 也拿不到（该函数从 / 开始且
+		 *   of_default_bus_match_table 只认 simple-bus/simple-mfd/isa/amba-bus）。
+		 *   → 需要 CONFIG_FB_SIMPLE=y（与 DRM_SIMPLEDRM 互斥，后者已关）。
+		 *
+		 * 显示时序：CONFIG_FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER=y 时，fbcon 在
+		 *   第一次 dummycon 输出（也就是第一条 printk）时通过 notifier 接管所有已
+		 *   注册的 fb → 只要 simplefb 先 probe，屏幕从最早阶段就有字。
+		 *
+		 * 参照主线同类机型 arch/arm64/boot/dts/qcom/msm8992-xiaomi-libra.dts:29-44
+		 * （小米自家 libra，写法完全一致）。
+		 *
+		 * 尺寸/格式：面板 1080x2340（官方 dts 与触摸坐标 0x437x0x923 双向印证）。
+		 *   LK 实际用的像素格式未知，先按 x8r8g8b8（32bpp，stride 4320）——
+		 *   官方 cmdline 有 "video=vfb:640x400,bpp=32"，32bpp 是合理默认。
+		 *   若真机上文字可见但颜色错乱/斜切，改 format="r8g8b8"+stride 3240 再试
+		 *   （见 scripts/try-splash-fb.sh）。颜色错不影响读日志。
+		 */
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		framebuffer0: framebuffer@9c000000 {
+			status = "okay";
+			compatible = "simple-framebuffer";
+			/* 整块 35 MiB 都交出去：LK 可能多缓冲，DPU 正在扫，别只映射一帧 */
+			reg = <0x0 0x9c000000 0x0 0x2300000>;
+			width = <1080>;
+			height = <2340>;
+			stride = <4320>;		/* 1080 * 4 */
+			format = "x8r8g8b8";
+		};
+	};
+
+	/* ---- W109：同一块内存的「根级」副本，给 DRM simpledrm 用 --------------------
+	 *
+	 * 上面 /chosen 里那份只有 fbdev 的 simplefb 能吃到（simplefb_init() 显式遍历
+	 * /chosen 的子节点）。DRM 的 simpledrm 是普通 platform driver，只认 platform
+	 * device。
+	 *
+	 * 原注释（第 92-98 行）说「根级节点也拿不到，因为 of_platform_default_populate()
+	 * 的 of_default_bus_match_table 只认 simple-bus/simple-mfd/isa/amba-bus」——
+	 * 这个结论是错的。看 drivers/of/platform.c:of_platform_bus_create()：
+	 *
+	 *     dev = of_platform_device_create_pdata(bus, bus_id, platform_data, parent);
+	 *     if (!dev || !of_match_node(matches, bus))
+	 *             return 0;          ← 只有「继续递归子节点」受 matches 限制
+	 *
+	 * 也就是：先无条件给节点本身建 platform device，matches 只决定要不要往下走。
+	 * 所以把节点放在 / 下面（不要放在 /chosen 里，chosen 没有 compatible 会被
+	 * strict 检查跳过）就能被 of_platform_default_populate_init() 建出设备，
+	 * simpledrm 的 of_match_table 里正是 { .compatible = "simple-framebuffer" }。
+	 *
+	 * 这样 /dev/dri/card0 就有了，且**完全不碰 mdss/dsi/面板** —— ABL 已经把 DSI
+	 * PLL 和面板时序配好并在持续扫描 0x9c000000，我们只往这块内存画像素。
+	 * 这是绕开「厂商 HWC 依赖 4.19 私有 sde_drm ioctl」那条死路的唯一现实入口。
+	 *
+	 * 与 FB_SIMPLE 的关系：两者都会绑 simple-framebuffer，必须只留一个。
+	 * W109 起 cas_defconfig.fragment 里 CONFIG_FB_SIMPLE=n、CONFIG_DRM_SIMPLEDRM=y。
+	 * 上面 /chosen 那份保留不删（无害，没人绑），方便随时切回 simplefb 对照。
+	 */
+	framebuffer: framebuffer@9c000000 {
+		status = "okay";
+		compatible = "simple-framebuffer";
+		reg = <0x0 0x9c000000 0x0 0x2300000>;
+		width = <1080>;
+		height = <2340>;
+		stride = <4320>;
+		format = "x8r8g8b8";
+	};
+
+	/* ---- 物理按键 ----------------------------------------------------------
+	 * A86 启用。取值来自原厂 cas-merged.dts 的 gpio_keys 节点（dts:742-766）：
+	 *   vol_up  gpios = <&pm8150_gpios 6 GPIO_ACTIVE_LOW>  linux,code = 0x73(KEY_VOLUMEUP)
+	 *   hall    gpios = <&tlmm 14 GPIO_ACTIVE_LOW>        linux,code = 0, input-type = 5(EV_SW)
+	 * 原厂还有 linux,can-disable / debounce-interval = <0x0f>，一并照抄。
+	 * 依赖：CONFIG_KEYBOARD_GPIO=y（已 y）+ pm8150_gpios（走 SPMI）。
+	 * 若 SPMI 未通，本节点会 EPROBE_DEFER，不影响其它驱动。
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+		label = "gpio-keys";
+
+		key-vol-up {
+			label = "volume_up";
+			gpios = <&pm8150_gpios 6 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEUP>;
+			linux,input-type = <1>;
+			linux,can-disable;
+			debounce-interval = <15>;
+			wakeup-source;
+		};
+
+		key-hall {
+			label = "hall_key";
+			gpios = <&tlmm 14 GPIO_ACTIVE_LOW>;
+			linux,code = <0>;
+			linux,input-type = <5>;
+			debounce-interval = <15>;
+			wakeup-source;
+		};
+	};
+};
+
+/* ============================ 供电（固定轨认领） ============================
+ * 来源：dts\cas-merged.dts 反解 ufshc / ufsphy 的 supply phandle，逐个落到 PMIC rail：
+ *   ufshc@1d84000  vcc-supply    = phandle 0x38f = rpmh-regulator-ldoa17  (dts:7268)
+ *                  vccq-supply   = phandle 0x38a = rpmh-regulator-ldoa6   (dts:7066)
+ *                  vccq2-supply  = phandle 0x0ab = rpmh-regulator-smpa4   (dts:6933)
+ *   ufsphy@1d87000 vdda-phy-supply= phandle 0x07e = rpmh-regulator-ldoa5   (dts:7025)
+ *                  vdda-pll-supply= phandle 0x07f = rpmh-regulator-ldoa9   (dts:7102)
+ * 与主线 arch/arm64/boot/dts/qcom/sm8250-mtp.dts 的 l17a_3p0 / l6a_1p2 / s4a_1p8 /
+ * l5a_0p875 / l9a_1p2 一一对应 → 直接用 mtp 的电压窗口。
+ */
+/ {
+	vph_pwr: vph-pwr-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vph_pwr";
+		regulator-min-microvolt = <3700000>;
+		regulator-max-microvolt = <3700000>;
+	};
+
+	/* 触摸 avdd —— 原厂是「GPIO 69 使能的 load switch」，不是 RPMH LDO。
+	 *
+	 * 证据（dts/cas-merged.dts，原厂 overlay）：
+	 *   :34760  avdd-supply = <0x6e8>;        ← fts@49 的 avdd
+	 *   :725-731 touch_vddio_vreg: touch_vddio_vreg {
+	 *                phandle = <0x6e8>;
+	 *                gpio = <0x65 0x45 0x00>;   ← tlmm GPIO 69, ACTIVE_HIGH
+	 *                enable-active-high;
+	 *                regulator-name = "disp_vddio_vreg";
+	 *                compatible = "regulator-fixed"; };
+	 *   <0x6e8> 全树消费者只有 :34760（触摸）这一处。
+	 *
+	 * 反过来，原厂的 rpmh-regulator-ldoa13 / pm8150_l13（:7193-7209，
+	 * 3.008 V）在整份 cas-merged.dts 里**零消费者** —— 我们此前把
+	 * avdd 接在那颗 LDO 上属于猜错，GPIO 69 从未被申请，一直是低电平。
+	 * 这正好解释 W52 实测的 43 05 01「Mutual negative detect Force cal」：
+	 * VDD(1.8V) 供数字核，所以固件在跑、I2C 通、命令能回显；而模拟前端
+	 * 的 AVDD 没上电 → 互容检测读到负值 → 固件强制校准后再无事件。
+	 *
+	 * 电压取 3.3 V：原厂 fts_enable_reg()（work/stock/fts521/fts.c:6398-6408）
+	 * 对 avdd 做 regulator_set_voltage(avdd, 3300000, 3300000) +
+	 * regulator_set_load(avdd, 100000)。
+	 *
+	 * regulator-boot-on 让 fixed.c 在 probe 期就用 GPIOD_OUT_HIGH 拿 GPIO
+	 * （drivers/regulator/fixed.c:255-258 + :148-149），即内核一启动
+	 * GPIO 69 就是高的，不依赖 stmfts 绑定。
+	 * 注意 regulator-fixed 要求 min == max，否则 -EINVAL（同 l17a 的坑）。
+	 */
+	cas_ts_avdd_3p3: touch-vddio-vreg {
+		compatible = "regulator-fixed";
+		regulator-name = "cas_ts_avdd_3p3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&tlmm 69 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-always-on;
+		regulator-boot-on;
+		vin-supply = <&vph_pwr>;
+	};
+
+	/* smpa4 → UFS vccq2 */
+	vreg_s4a_1p8: pm8150-s4 {
+		compatible = "regulator-fixed";
+		regulator-name = "vreg_s4a_1p8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+		regulator-boot-on;
+		vin-supply = <&vph_pwr>;
+	};
+
+	/* ldoa5 → UFS PHY vdda-phy */
+	vreg_l5a_0p875: pm8150-l5 {
+		compatible = "regulator-fixed";
+		regulator-name = "vreg_l5a_0p875";
+		regulator-min-microvolt = <880000>;
+		regulator-max-microvolt = <880000>;
+		regulator-always-on;
+		regulator-boot-on;
+		vin-supply = <&vph_pwr>;
+	};
+
+	/* ldoa6 → UFS vccq */
+	vreg_l6a_1p2: pm8150-l6 {
+		compatible = "regulator-fixed";
+		regulator-name = "vreg_l6a_1p2";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		regulator-always-on;
+		regulator-boot-on;
+		vin-supply = <&vph_pwr>;
+	};
+
+	/* ldoa9 → UFS PHY vdda-pll */
+	vreg_l9a_1p2: pm8150-l9 {
+		compatible = "regulator-fixed";
+		regulator-name = "vreg_l9a_1p2";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		regulator-always-on;
+		regulator-boot-on;
+		vin-supply = <&vph_pwr>;
+	};
+
+	/* ldoa17 → UFS vcc
+	 * ⚠️ 原厂是 RPMH VRM 稳压器（/soc/rsc@18200000/rpmh-regulator-ldoa17，
+	 *    compatible = "qcom,rpmh-vrm-regulator"，子节点 regulator-pm8150-l17：
+	 *    min=max=init-voltage=0x261600=2496000 µV，qcom,set=<3>）。
+	 *    这里用 regulator-fixed 假扮 —— 电压由 ABL 在起 UFS 前已按 init-voltage
+	 *    预置好，内核不需要（也没法）改它。
+	 *    **regulator-fixed 要求 min == max**：给成窗口会被
+	 *    drivers/regulator/fixed.c 判为
+	 *    "Fixed regulator specified with variable voltages" → -EINVAL，
+	 *    设备 probe 失败 → UFS 永远 deferred（实测就是这个原因）。
+	 */
+	vreg_l17a_3p0: pm8150-l17 {
+		compatible = "regulator-fixed";
+		regulator-name = "vreg_l17a_3p0";
+		regulator-min-microvolt = <2496000>;
+		regulator-max-microvolt = <2496000>;
+		regulator-always-on;
+		regulator-boot-on;
+		vin-supply = <&vph_pwr>;
+	};
+
+	};
+
+/* ==================== M1-b: 触摸两条轨换成真 RPMH 稳压器 ====================
+ * 为什么必须换：`drivers/regulator/fixed.c` 的 fixed 轨没有硬件回读，`regulator_summary`
+ * 实测 vreg_l1c_1p8 / vreg_l13a_3p0 都是 `open=0` 且下面一条子消费者都没有 ——
+ * 说明它们从未真正打开过 PMIC 上的 LDO。外壳上这两根线（i2c13 的 SDA/SCL，
+ * gpio36/37）被钳死在低电平、笔尖复位也不释放，正是芯片没电的表现。
+ *
+ * 真值来自设备自己的 cmd-db（/sys/kernel/debug/cmd-db，Slave ARC v16.0）：
+ *   0x40a00: ldoa13   0x42d00: ldoc1   0x40c00: ldoa17 （全表无 ldol*）
+ * 按 qcom-rpmh-regulator.c 的 RPMH_VREG(_name,_resource_name,...) +
+ * scnprintf(..., rpmh_resource_name, pmic_id) 解码：
+ *   "ldo%s1"  + pmic_id "c"（pm8150l）→ ldoc1
+ *   "ldo%s13" + pmic_id "a"（pm8150） → ldoa13
+ * 所以原厂 overlay 里 rpmh-regulator-ldoc1 属于 **pm8150l**、rpmh-regulator-ldoa13
+ * 属于 **pm8150**；两者在主线 5.15 的 pm8150_vreg_data[]/pm8150l_vreg_data[] 里都在
+ * （ldo13 = pmic5_pldo，范围 1504000..3544000，3008000 合法；
+ *   pm8150l ldo1 = pmic5_pldo_lv，范围 1504000..2000000，1800000 合法）。
+ *
+ * 三个驱动硬约束（照做，否则整个容器 deferred）：
+ *  1. 容器节点必须有 `qcom,pmic-id`（rpmh_regulator_probe 缺它直接 dev_err 返回）。
+ *  2. 子节点名必须是 `ldo13` / `ldo1` —— rpmh_regulator_init_vreg 用
+ *     of_node_name_eq(node, rpmh_data->name) 做精确匹配，写 `regulator-pm8150-l13` 找不到。
+ *  3. 子节点 desc.supply_name 会被设成 rpmh_data->supply_name
+ *     （ldo13 → "vdd-l13-l16-l17"、pm8150l ldo1 → "vdd-l1-l8"），
+ *     regulator_resolve_supply() 在 probe 期（have_full_constraints() 还是 false）
+ *     找不到对应 <name>-supply 就 dev_err + -EPROBE_DEFER 卡住整个容器。
+ *     → 必须显式写 vdd-l13-l16-l17-supply / vdd-l1-l8-supply。
+ *     原厂这两路分别挂在 bob 和 s4a 上；我们没有 bob 驱动，统一挂 vph_pwr
+ *     （3.7 V 输入远高于 LDO 输出的 3.008 V / 1.8 V，压差充足，不影响点火）。
+ *
+ * 注意：只在容器里声明我们真正需要的那一路，不复制 mtp 的整份 19 路 LDO ——
+ * 每一路都会真的向 RPMH 写命令，多写没意义还可能和 ABL 的预置打架。
+ */
+&apps_rsc {
+	pm8150-rpmh-regulators {
+		compatible = "qcom,pm8150-rpmh-regulators";
+		qcom,pmic-id = "a";
+
+		vdd-l13-l16-l17-supply = <&vph_pwr>;
+
+		/* 触摸 avdd：原厂 rpmh-regulator-ldoa13 / regulator-pm8150-l13
+		 * min=max=init-voltage=0x2de600=3008000 µV，qcom,set=<3>、init-mode=<2> */
+		vreg_l13a_3p0: ldo13 {
+			regulator-name = "vreg_l13a_3p0";
+			regulator-min-microvolt = <3008000>;
+			regulator-max-microvolt = <3008000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			/* always-on + boot-on：让 regulator core 在注册时就真的向
+			 * RPMH 发一次 enable/电压/模式命令，而不是等 stmfts 来 enable。
+			 * 好处是哪怕触摸驱动还没走到 power_on，LDO 也已经在供电，
+			 * 我们能从 regulator_summary 的 open 计数确认硬件真被打开。 */
+			regulator-always-on;
+			regulator-boot-on;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	pm8150l-rpmh-regulators {
+		compatible = "qcom,pm8150l-rpmh-regulators";
+		qcom,pmic-id = "c";
+
+		vdd-l1-l8-supply = <&vph_pwr>;
+		/* CAS128: ldo2 = 面板 dvdd 的输入轨（pmic5_nldo 拓扑 vdd-l2-l3） */
+		vdd-l2-l3-supply = <&vph_pwr>;
+
+		/* 触摸 vdd：原厂 rpmh-regulator-ldoc1 / regulator-pm8150a-l1
+		 * min=max=init-voltage=0x1b7740=1800000 µV，qcom,set=<3>。
+		 * 注意 regulator-name 仍是 pm8150a_l1（与 dtbo 完全一致），
+		 * 但物理上这颗 LDO 由 pm8150l 的 ldoc1 资源号控制。 */
+		vreg_l1c_1p8: ldo1 {
+			regulator-name = "vreg_l1c_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
+			regulator-boot-on;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* CAS128: 面板 dvdd = 原厂 pm8150a_l2（rpmh-regulator-ldoc2）
+		 * min=max=init-voltage=0x124f80=1200000 µV，qcom,set=<3>、init-mode=<2>
+		 * 物理上由 pm8150l 的 ldoc2 资源号控制，与 ldo1 同容器。 */
+		vreg_l2c_1p2: ldo2 {
+			regulator-name = "vreg_l2c_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
+			regulator-boot-on;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+/* ============================ 调试串口 ============================
+ * qupv3_se2_2uart @ 0x988000 —— 官方 ttyMSM0。
+ * pinctrl-0 = <&qup_uart2_default> 已在 sm8250.dtsi:912 写好。
+ */
+&uart2 {
+	status = "okay";
+};
+
+/* ============================ 存储 ============================
+ * UFS 3.1 (ufshc@1d84000) + QMP UFS PHY (phy@1d87000)。
+ * 主线 5.15 已支持 "qcom,sm8250-ufshc" / "qcom,sm8250-qmp-ufs-phy"（实测）。
+ * 电压轨道 M1 阶段交给 bootloader；M2 再补 vcc/vccq/vccq2。
+ */
+&ufs_mem_hc {
+	status = "okay";
+
+	/* rail 反解自官方 dts（见上方供电段注释），数值对齐主线 sm8250-mtp */
+	vcc-supply = <&vreg_l17a_3p0>;
+	vcc-max-microamp = <750000>;
+	vccq-supply = <&vreg_l6a_1p2>;
+	vccq-max-microamp = <700000>;
+	vccq2-supply = <&vreg_s4a_1p8>;
+	vccq2-max-microamp = <750000>;
+};
+
+&ufs_mem_phy {
+	status = "okay";
+
+	vdda-phy-supply = <&vreg_l5a_0p875>;
+	vdda-max-microamp = <90200>;
+	vdda-pll-supply = <&vreg_l9a_1p2>;
+	vdda-pll-max-microamp = <19000>;
+};
+
+/* ============================ TLMM ============================
+ * CAS E04：把 GPIO 数量从 sm8250 的 181 180，
+ * 与 sm8250_groups[] 的条目数一致（原厂 kona 驱动也是 180）。
+ * 不改这一条，pinctrl core 会因为 range 超出 ngpios 而报错。
+ */
+&tlmm {
+	gpio-ranges = <&tlmm 0 0 180>;
+};
+
+/* ============================ USB ============================
+ * 主控制器 usb@a600000（官方 cmdline androidboot.usbcontroller=a600000.dwc3）。
+ * SS PHY 是 usb3+dp combo（官方 disabled，但 mainline 有 sm8250_usb3dpphy_cfg）。
+ */
+&usb_1 {
+	status = "okay";
+};
+
+&usb_1_dwc3 {
+	/* bring-up 期用 peripheral（可走 USB 网卡/ACM shell）；量产再切 dr_mode 由 extcon 决定 */
+	dr_mode = "peripheral";
+	maximum-speed = "super-speed";
+
+	/* ---- CAS E03：把 reg 放大到 0xe000 ------------------------------------
+	 * sm8250.dtsi 给的是 0xcd00（到 0xccff 为止），但 DWC31 的 DWC3_LLUCTL 在
+	 * 偏移 0xd024（drivers/usb/dwc3/core.h:173）。ACK 5.15.195 的
+	 * dwc3_core_init 在 (hw_mode != GADGET && IP_IS(DWC31) && max_speed==SUPER)
+	 * 时会 read-modify-write 这个寄存器 → 越界 → SMMU 之前的 level-3
+	 * translation fault（E02 的 oops 就是它，pc=dwc3_core_init+0xae8）。
+	 * 0xe000 覆盖到 0xa60dfff；下一个用到这段地址的节点是 0x0a6f8800，安全。
+	 */
+	reg = <0 0x0a600000 0 0xe000>;
+};
+
+&usb_1_hsphy {
+	status = "okay";
+};
+
+&usb_1_qmpphy {
+	status = "okay";
+};
+
+/* ============================ GENI 总线 ============================
+ * ⚠️ 关键修正（2026-11-18）：i2c11 / i2c13 挂在 **qupv3_id_1**（geniqup@ac0000）下，
+ *    不是 qupv3_id_0（geniqup@9c0000）。早期注释写错了，导致只打开了 wrap 0，
+ *    而 i2c11/i2c13 的父节点仍是 disabled → 子设备根本不被创建 → `i2c: 0`。
+ *    依据：sm8250.dtsi:1113 `qupv3_id_1: geniqup@ac0000 { ... i2c11: i2c@a8c000;
+ *    i2c13: i2c@a94000; }`，两者 reg 分别为 0xa8c000 / 0xa94000。
+ *    另外 i2c11/i2c13 的 dmas 指向 gpi_dma1（dma-controller@a00000），
+ *    该节点在 dtsi 里也是 disabled，必须一起打开，否则 geni 拿不到 DMA 通道。
+ *
+ * qupv3_id_0（0x9c0000）保留：debug UART serial@988000 在它下面，是 console 的实体。
+ */
+&qupv3_id_0 {
+	status = "okay";
+};
+
+&qupv3_id_1 {
+	status = "okay";
+};
+
+&gpi_dma1 {
+	status = "okay";
+};
+
+&i2c13 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	/* 触摸：原厂 compatible 是 "st,fts"（dtbo fragment@89 st_fts@49 / fragment@112 fts@49）。
+	 * 主线 5.15 的 stmfts.c 只认 "st,stmfts"，已在驱动里加上 "st,fts" 的 of_match
+	 * （见 tools/_kpatch_stmfts_compat.py），无需自写驱动。 */
+	touchscreen@49 {
+		/* "st,stmfts5" 排在最前：W43 实测证明这颗是 FTS5 语义的控制器
+		 * （唯一真实事件是 0x03 = STMFTS5_EV_CONTROLLER_READY，而 FTS4 把它
+		 * 当成 MULTI_TOUCH_ENTER 忽略），驱动用 of_device_is_compatible()
+		 * 选 FTS5 路径。保留 "st,fts" 只是为了让同一份 dtb 在旧驱动下也能绑定。 */
+		compatible = "st,stmfts5", "st,fts";
+		/* cas vendor fts,x-max = 0x438; fts,y-max = 0x924. */
+		touchscreen-size-x = <1080>;
+		touchscreen-size-y = <2340>;
+		reg = <0x49>;
+		interrupt-parent = <&tlmm>;
+		/* 必须是 LEVEL_LOW，不能是 EDGE_FALLING（实测踩到，W37 定位）：
+		 * 原厂 dtbo 写的是 <0x27 0x2008>，0x2008 & 0xf = 8 = IRQ_TYPE_LEVEL_LOW。
+		 * ST FTS 的 INT 是「有事件待读」就一直保持低电平，电平在 enable_irq()
+		 * 之前就已经拉低了 —— 用下降沿触发就永远等不到下一个沿，cmd_done 不被
+		 * complete，stmfts_command 1s 后返回 -110。
+		 * 证据：grep -c "timed out" 为 0（I2C 全成功）、a94000.i2c GIC 165 计 3 次、
+		 * g39 io=0x0（带 pull-up 仍为 0 → 芯片在主动驱动低）。 */
+		interrupts = <39 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&tlmm 38 GPIO_ACTIVE_HIGH>;
+		/* 供电：原厂 __fixups__ 里 vdd=pm8150a_l1(1.8V)、avdd=pm8150_l13(3.008V)，
+		 * 两个都是 RPMH 5G LDO。不认领的话 stmfts 拿到 dummy regulator，
+		 * 芯片不上电 → i2c 读超时 -110（实测踩到）。 */
+		vdd-supply = <&vreg_l1c_1p8>;
+		/* W53：avdd 换成 GPIO 69 的 load switch（原厂 touch_vddio_vreg），
+		 * 不再用 rpmh ldoa13 —— 那颗在原厂 DT 里零消费者。见文件上方注释。 */
+		avdd-supply = <&cas_ts_avdd_3p3>;
+		/* irq 由 pinctrl 的 bias-pull-up 常开提供；reset 由 pin state 的 output-high 拉高。
+		 * stmfts.c 本身不碰 reset-gpio（全文件无 gpiod_get），复位靠 pin state 的
+		 * output-high 完成，与原厂 pmx_ts_active 的配置一致。 */
+		pinctrl-names = "default";
+		pinctrl-0 = <&cas_ts_int_default &cas_ts_reset_default
+			     &cas_ts_avdd_default>;
+	};
+};
+
+&i2c11 {
+	status = "okay";
+	clock-frequency = <400000>;
+	/* awinic aw8697 触觉马达 @0x5A（主线无驱动，M5 自写或放弃） */
+};
+
+/* ============================ 触摸引脚 ============================ */
+&tlmm {
+	cas_ts_int_default: cas-ts-int-default {
+		pins = "gpio39";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	cas_ts_reset_default: cas-ts-reset-default {
+		pins = "gpio38";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-high;
+	};
+
+	/* W53：触摸 AVDD 的 load-switch 使能脚（GPIO 69）。
+	 * 原厂把这根线交给 firmware 的 tsif1_clk 复用态（cas-merged.dts:16902），
+	 * 但那是给 TSIF 用的默认配置；这里触摸要的是普通 GPIO 输出。
+	 * 主线 sm8250.dtsi 没有 tsif 节点（0 命中），不会有人跟我们抢这根脚。 */
+	cas_ts_avdd_default: cas-ts-avdd-default {
+		pins = "gpio69";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-high;
+	};
+};
+
+/* ============================ 崩溃日志持久化（ramoops） ============================
+ * 目的（用户 2026-11-18）：崩溃后必须有日志可捞，且不能靠 UART（本机无 UART）。
+ * 落点选择依据：dts\cas-merged.dts 的 reserved-memory 表 → cas 自己的 PIL 区结束于
+ *   0x92700000（cdsp_secure_heap@8e100000 + 0x4600000），cont_splash_region 起于 0x9c000000。
+ *   主线 sm8250.dtsi 的 reserved 结束于 0x90500000。→ 0x90a00000 起 2 MiB 落在两者之间的空洞，
+ *   不压 splash 帧缓冲、不压任何 PIL 区。
+ * 机制：Qualcomm 暖复位（PON）DDR 不进掉电，ramoops 内容跨 reboot 保留；内核 pstore 栈
+ *   （CONFIG_PSTORE / PSTORE_RAM / PSTORE_CONSOLE / PSTORE_PMSG 全 y）把 panic 的 dmesg
+ *   与控制台输出写进这块内存，下次启动在 /sys/fs/pstore/ 读回。
+ */
+&{/reserved-memory} {
+	/* ---- splash 帧缓冲必须单独预留并加 no-map（否则 simplefb 必失败） ----------
+	 * 依据（arch/arm64 5.15.148 源码）：
+	 *   drivers/video/fbdev/simplefb.c:478  info->screen_base = ioremap_wc(...)
+	 *   arch/arm64/mm/ioremap.c:44-47      "Don't allow RAM to be mapped."
+	 *                                      if (WARN_ON(pfn_is_map_memory(...))) return NULL;
+	 *   arch/arm64/mm/init.c:187 pfn_is_map_memory() → memblock_is_map_memory()
+	 *   mm/memblock.c          return !memblock_is_nomap(region);
+	 * → 只要这块物理内存仍在 direct map（即只 memblock_reserve、没 no-map），
+	 *   ioremap_wc() 直接返回 NULL，simplefb_probe() 拿不到 screen_base 就失败，
+	 *   屏幕上一个字都不会出现。这是 simple-framebuffer 最常见的坑。
+	 *
+	 * 另注意：/chosen 的子节点**不参与**内存预留（drivers/of/fdt.c:__fdt_scan_reserved_mem
+	 * 只看 depth==1 且名字为 reserved-memory 的节点），所以必须在这里另写一份。
+	 * 两个节点的 reg 必须完全一致，simplefb 用的是 /chosen 那份。
+	 */
+	framebuffer@9c000000 {
+		reg = <0x0 0x9c000000 0x0 0x2300000>;
+		no-map;
+	};
+
+	ramoops@90a00000 {
+		compatible = "ramoops";
+		reg = <0x0 0x90a00000 0x0 0x200000>;
+		/* A86：必须 no-map。ramoops 用 ioremap()（fs/pstore/ram_core.c:470）
+		 * 拿映射；这块内存若仍在 direct map（只 memblock_reserve、没 no-map），
+		 * arm64 的 ioremap 直接返回 NULL（arch/arm64/mm/ioremap.c:44-47），
+		 * ramoops_probe 失败 → /sys/fs/pstore 不出现。与 simplefb 同一个坑。
+		 */
+		no-map;
+
+		record-size = <0x40000>;	/* 每条约 256 KiB，panic 记录 */
+		console-size = <0x180000>;	/* 1.5 MiB 控制台滚动缓冲（W142：1 MiB 装不下，扩到 1.5 MiB） */
+		pmsg-size = <0x40000>;		/* 用户态写 /dev/pmsg0 */
+	};
+};
+
+/*
+ * ============================ M3 显示：第一步 ============================
+ * 只让 MDSS / DPU / DSI0 / DSI-PHY 起来，**先不接面板节点**。
+ * 目的：单独验证 dispcc GDSC → MMCX 电源域 → apps_smmu → interconnect
+ *       这条链能不能走通，把「面板」这个变量隔离掉。
+ * 判据：/dev/dri/card0 出现 + dmesg 里 msm_dpu / dsi 正常 probe。
+ *
+ * vdda 是 dsi_cfg.c 里唯一强制要求的 supply（reg_cfg.regs = {"vdda"}），
+ * 缺了 devm_regulator_bulk_get 直接 -ENODEV，DSI/PHY 必 probe 失败。
+ * 面板侧 vddio(1.8V)/vci(3.0V)/lab/ibb(4.6V) 暂不接管 —— ABL 已经把屏点亮，
+ * 这几路现在就是开的，动它们反而会把 simplefb 弄黑。
+ */
+&dispcc {
+	status = "okay";
+};
+
+&mdss {
+	status = "okay";
+};
+
+&dsi0 {
+	status = "okay";
+	/*
+	 * W111: dsi0 / dsi0_phy 的寄存器块都在 MDSS 电源域（dispcc 的 MDSS_GDSC）里。
+	 * sm8250.dtsi 只给了 rpmhpd 的 SM8250_MMCX（那是 MX 供电轨），没给 GDSC，
+	 * 于是 pm_runtime_resume_and_get() 不会真的把 GDSC 打开，
+	 * 之后任何一次 PHY/MDSS 寄存器访问都是访问未上电外设 → NoC 挂死（W102/W103）。
+	 */
+	power-domains = <&dispcc MDSS_GDSC>;
+	vdda-supply = <&vreg_l9a_1p2>;
+
+	/*
+	 * W111: 删掉 sm8250.dtsi 里 dsi0 的 port@1 空 endpoint。
+	 * dsi_host_parse_dt() 的逻辑是：
+	 *   of_graph_get_endpoint_by_regs(np, 1, -1) == NULL → 直接 return 0（成功）
+	 *   有 endpoint 但没有 remote-endpoint           → -ENODEV
+	 * 现在还没有 panel 驱动，删掉 endpoint 就能让 DSI host probe 通过，
+	 * 用来单独验证 MDSS/DSI/PHY 这条链会不会再挂死。
+	 */
+	/* W112: 把 port@1 的空 endpoint 换成真正的 panel 连接。
+	 * dsi_host_parse_dt() 需要 of_graph_get_remote_node(np, 1, 0) 拿到 panel 节点，
+	 * 否则 msm_dsi_host_get_panel() 返回 -ENODEV，整条 DRM 链 bind 失败（W111 的现象）。 */
+	ports {
+		port@1 {
+			dsi0_out: endpoint {
+				remote-endpoint = <&j1s_in>;
+			};
+		};
+	};
+
+	/*
+	 * Xiaomi j1s 42 02 0a AMOLED，1080x2340，4 lane，cmd mode。
+	 * 原厂节点在 dtbo entry_26 的 fragment@44 里，这里是主线 binding 的等价物：
+	 *   qcom,platform-reset-gpio = <&tlmm 0x0c 0>   → reset-gpios GPIO 12
+	 *   qcom,platform-te-gpio    = <&tlmm 0x42 0>   → GPIO 66（当前驱动不用）
+	 *   qcom,mdss-dsi-reset-sequence = <1 1 0 1 1 10>
+	 *   qcom,panel-supply-entries → vddio 1.88 V / vci 3.008 V
+	 *   qcom,mdss-dsi-bl-pmic-control-type = "bl_ctrl_dcs"，bl-max-level = 0xFFF
+	 * 初始化序列见 drivers/gpu/drm/panel/panel-j1s-cmds.h（跳过 DSC 两条、亮度改 0xFFF）。
+	 */
+	panel@0 {
+		compatible = "cas,j1s-42-02-0a";
+		reg = <0>;
+
+		reset-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
+		/* CAS W126：面板只认 cmd mode：原厂 DT 里 j1s 三个 timing 节点全是
+		 * dsi_cmd_mode，video 包它不解析（W125 实测 DPU 侧全绿、面板全黑）。
+		 */
+		cas,cmd-mode;
+		/* W125: 回到 video-burst mode。
+		 * cmd mode 的帧流（PP → DSI 每帧触发）在上游 5.15 里根本不存在：
+		 *   - dsi_ctrl_config() 把 MDP_TRIGGER 写死成 TRIGGER_NONE
+		 *   - INTF_DSI_CMD_MODE_TRIGGER_EN(0x084) 全树从不写，实测也写不进去
+		 *   - dpu_encoder_phys_cmd.c 从不调 enable_timing
+		 * 而 video mode 下 phys_vid 会调 enable_timing，DSI 确实发过帧
+		 * （W114 实测 dsi_isr=115，屏幕刷出了内核日志）。
+		 * 想切回 cmd mode 就在这行加回 cas,cmd-mode;
+		 */
+		te-gpios = <&tlmm 66 GPIO_ACTIVE_HIGH>;
+
+		/* PMIC（pm8150/8150l/8009）当前没 probe 上来（SPMI 挂了），这两路 fixed
+		 * 轨是 always-on 空操作；面板真实电源靠 ABL 留下的状态。驱动按可选处理。 */
+		vddio-supply = <&vreg_l1c_1p8>;
+		vci-supply = <&vreg_l13a_3p0>;
+		/* CAS128: 面板 dvdd（1.2 V，EL 驱动逻辑电源），原厂 pm8150a_l2 */
+		dvdd-supply = <&vreg_l2c_1p2>;
+
+		port {
+			j1s_in: endpoint {
+				remote-endpoint = <&dsi0_out>;
+			};
+		};
+	};
+};
+
+&dsi0_phy {
+	status = "okay";
+	power-domains = <&dispcc MDSS_GDSC>;
+	vdda-supply = <&vreg_l9a_1p2>;
+	vdds-supply = <&vreg_l5a_0p875>;
+};
+
+/*
+ * ============================ TODO（按里程碑顺序） ============================
+ *
+ * [M2] regulator：从官方 dts 的 rpmh vrm 句柄反解 rail 名，补：
+ *       面板 vddio=pm8150_l14 / vci=pm8150_l13 / dvdd=pm8150a_l2
+ *       （见 dts\cas-merged.dts 的 sde_dsi 段）
+ *
+ * [M1] ramoops：首次启动后 `cat /proc/iomem` 找一段确认空闲的 reserved 区，然后加：
+ *       reserved-memory {
+ *           ramoops@XXXXXXXX {
+ *               compatible = "ramoops";
+ *               reg = <0 0xXXXXXXXX 0 0x200000>;
+ *               record-size = <0x40000>;
+ *               console-size = <0x100000>;
+ *               ftrace-size = <0x40000>;
+ *               pmsg-size = <0x40000>;
+ *           };
+ *       };
+ *
+ * [M3] 显示：mdss/dsi0/dsi_phy0/dispcc + 面板（1080x2340 cmd mode）。
+ *       注意主线 5.15 无 msm DSC 栈（docs/05-mainline-verified.md），先走非压缩模式点屏。
+ *
+ * [M4] 充电：bq25790@6B / smb1396@34,35 / bq28z610@55（i2c15 @0x884000），主线全无驱动。
+ *
+ * [M5] 音频：cs35l41@40,@42（i2c3 @0x98c000，需从 5.16 backport）+ wcd938x。
+ *
+ * [P2] WiFi：QCA6390 走 PCIe（ath11k），需要一个 wifi@ 节点 + 供电/时钟时序，
+ *       以及 board-2.bin/bdwlan 校准文件（从 stock 的 /vendor/firmware 提取）。
+ */
+
+/* ============================ A86：PMIC PON 电源键 ============================
+ * pm8150.dtsi:56 的 pon_pwrkey 默认 status = "disabled"，主线 5.15 的
+ * drivers/input/misc/pm8941-pwrkey.c:347 只认 "qcom,pm8941-pwrkey"，
+ * 该节点一旦启用即注册一个 EV_KEY/KEY_POWER 输入设备 → /dev/input 出现。
+ * 原厂 cas-merged.dts 的 qcom,power-on@800 也带 power-key 子节点，方向一致。
+ * 依赖 SPMI（中断走 spmi arbiter 的 irq domain）；SPMI 未通时本节点 EPROBE_DEFER。
+ */
+&pon_pwrkey {
+	status = "okay";
+};

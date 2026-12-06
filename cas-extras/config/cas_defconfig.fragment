@@ -1,0 +1,246 @@
+# =============================================================================
+# cas (Xiaomi Mi 10 Ultra / SM8250) — 内核配置片段（5.15.148）
+#
+# 用法（scripts/build-kernel.sh config 会自动调用）：
+#   make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
+#   scripts/kconfig/merge_config.sh -m -O . .config cas_defconfig.fragment
+#   make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+#
+# 原则：
+#   - 只写 arm64 defconfig 缺失或默认关闭、而 cas 必需/调试强烈需要的项。
+#   - 每一项都在 docs/05-mainline-verified.md 里有源码取证（存在才打开）。
+#   - 用不到的（相机、GPU、WiFi）先全部打开也行——它们是模块/可选，不影响 bring-up，
+#     但能省掉"驱动没编进去"的排查时间，所以 bring-up 期一律 =y。
+# =============================================================================
+
+# ---- 平台骨架 ----
+CONFIG_ARCH_QCOM=y
+CONFIG_ARM64_VA_BITS_39=y
+CONFIG_QCOM_SCM=y
+CONFIG_QCOM_SMEM=y
+CONFIG_QCOM_SMD_RPM=y
+CONFIG_QCOM_RPMH=y
+CONFIG_QCOM_RPMHPD=y
+CONFIG_QCOM_RPMPD=y
+CONFIG_QCOM_PDC=y
+CONFIG_QCOM_LLCC=y
+CONFIG_QCOM_TSENS=y
+CONFIG_QCOM_APCS_IPC=y
+CONFIG_QCOM_GSBI=y
+
+# ---- 时钟 / 互连 / pinctrl ----
+CONFIG_QCOM_CLK_RPMH=y
+CONFIG_SM_GCC_8250=y
+CONFIG_SM_DISPCC_8250=y
+CONFIG_SM_CAMCC_8250=y
+CONFIG_SM_VIDEOCC_8250=y
+CONFIG_SM_GPUCC_8250=y
+CONFIG_INTERCONNECT_QCOM=y
+CONFIG_INTERCONNECT_QCOM_SM8250=y
+CONFIG_INTERCONNECT_QCOM_RPMH=y
+CONFIG_PINCTRL_SM8250=y
+CONFIG_PINCTRL_QCOM_SPMI_PMIC=y
+
+# ---- 中断 / mailbox / rpmsg ----
+CONFIG_QCOM_SMP2P=y
+CONFIG_QCOM_SMSM=y
+CONFIG_RPMSG_QCOM_GLINK_SMEM=y
+CONFIG_RPMSG_QCOM_SMD=y
+CONFIG_QCOM_AOSS_QMP=y
+
+# ---- 调试串口（ttyMSM0 = uart2 @0x988000）----
+CONFIG_I2C_QCOM_GENI=y
+CONFIG_SERIAL_QCOM_GENI=y
+CONFIG_SERIAL_QCOM_GENI_CONSOLE=y
+CONFIG_SERIAL_QCOM_GENI_GPIO=y
+# earlycon=msm_geni_serial,0x988000 依赖下面这项
+CONFIG_SERIAL_EARLYCON=y
+CONFIG_SERIAL_EARLYCON_ARM_SEMIHOST=n
+CONFIG_CMDLINE_EXTEND=n
+
+# ---- 存储（根文件系统）----
+CONFIG_SCSI=y
+CONFIG_BLK_DEV_SD=y
+CONFIG_SCSI_UFSHCD=y
+CONFIG_SCSI_UFSHCD_PLATFORM=y
+CONFIG_SCSI_UFS_QCOM=y
+CONFIG_SCSI_UFS_CRYPTO=y
+CONFIG_PHY_QCOM_QMP=y
+
+# ---- USB（备用 shell / 刷机通道）----
+CONFIG_USB_SUPPORT=y
+CONFIG_USB_XHCI_HCD=y
+CONFIG_USB_DWC3=y
+CONFIG_USB_DWC3_QCOM=y
+CONFIG_USB_DWC3_DUAL_ROLE=y
+CONFIG_PHY_QCOM_QMP=y
+CONFIG_PHY_QCOM_USB_SNPS_FEMTO_V2=y
+CONFIG_TYPEC=y
+CONFIG_TYPEC_QCOM_PMIC=y
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_SERIAL=y
+CONFIG_USB_CONFIGFS_ACM=y
+CONFIG_USB_CONFIGFS_RNDIS=y
+
+# ---- 显示（M3 打开；先编进去，运行时靠 dts status 控制）----
+CONFIG_DRM=y
+CONFIG_DRM_MSM=y
+CONFIG_DRM_MSM_DSI=y
+CONFIG_DRM_MSM_DP=y
+CONFIG_DRM_PANEL=y
+CONFIG_DRM_PANEL_SIMPLE=y
+CONFIG_DRM_PANEL_SAMSUNG_SOFEF00=y
+CONFIG_DRM_PANEL_VISIONOX_RM69299=y
+# ⚠️ W139 起关掉 DRM 的 fbdev 模拟（CONFIG_DRM_FBDEV_EMULATION）。
+#    原因：它会在 msm 绑定时生成 msmdrmfb 并让 fbcon 不停发起 atomic commit；
+#    我们的 cmd-mode 帧流还没打通（PP 一行不写），每次 commit 都打一组
+#      [drm:dpu_encoder_frame_done_timeout] [dpu error]enc31 frame done timeout
+#      CASHACK CMD: wait_for_idle ret=-110 / CASHACK CTL: reset ctl=2 ...
+#    约 11 行/秒，130 秒就把 pstore（1 MB 环形缓冲）冲光 —— 跑 Android 时
+#    开机早期的 zygote / surfaceflinger / composer 日志全部丢失，没法调试。
+#    Debian 侧的 console 走串口 ttyMSM0，不需要 fbdev。
+#    试过运行时 unbind msm → 8.9 s 内核 panic；试过 DSI DPMS Off → 循环照旧。
+#    所以只能在编译期关掉。
+# CONFIG_DRM_FBDEV_EMULATION is not set
+# CONFIG_DRM_FBDEV_OVERALLOC is not set
+CONFIG_FB=y
+# ⚠️ W109 起改用 DRM 的 simpledrm，FB_SIMPLE 关掉。
+#    理由（详见 dts/cas-5.15.dts 里 framebuffer 节点的注释）：
+#      · simplefb 只给 /dev/fb0，是 fbdev 世界的终点，Android 的 SurfaceFlinger 用不上；
+#      · simpledrm 给 /dev/dri/card0（KMS + atomic + dumb buffer），是 drm_hwcomposer
+#        的入口，也是「5.15 上跑安卓」这条路线唯一现实的起点；
+#      · 两者都绑 compatible="simple-framebuffer"，同时开会抢同一块内存，必须只留一个。
+#    屏幕日志不受影响：DRM_FBDEV_EMULATION=y 会生成 simpledrmdrmfb，fbcon 照常绑上去，
+#    /dev/fb0 仍然存在（只是由 drm 提供）。
+#
+#    历史（保留，避免再踩）：曾经必须写 CONFIG_FB_SIMPLE=y，因为 DRM_MSM 拿不到面板
+#    就不建 fbdev，fbcon 无设备可绑 → 屏幕上永远没有内核日志。现在改由 simpledrm 供
+#    fbdev，前提不变（面板仍然不参与）。
+# CONFIG_FB_SIMPLE is not set
+CONFIG_DRM_SIMPLEDRM=y
+CONFIG_FRAMEBUFFER_CONSOLE=y
+CONFIG_FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER=y
+CONFIG_LOGO=y
+
+# ---- regulator（面板 lab/ibb 用 mainline labibb）----
+CONFIG_REGULATOR=y
+CONFIG_REGULATOR_FIXED_VOLTAGE=y
+CONFIG_REGULATOR_QCOM_LABIBB=y
+CONFIG_REGULATOR_QCOM_RPMH=y
+CONFIG_REGULATOR_QCOM_SPMI=y
+
+# ---- remoteproc（adsp/cdsp/slpi，音频与传感器前置）----
+CONFIG_REMOTEPROC=y
+CONFIG_QCOM_Q6V5_PAS=y
+CONFIG_QCOM_Q6V5_COMMON=y
+CONFIG_QCOM_SYSMON=y
+CONFIG_QCOM_WCNSS_PIL=y
+CONFIG_RPMSG_QCOM_GLINK_RPM=y
+
+# ---- SMMU / IOMMU ----
+CONFIG_IOMMU_SUPPORT=y
+CONFIG_ARM_SMMU=y
+CONFIG_ARM_SMMU_QCOM=y
+CONFIG_QCOM_IOMMU=y
+
+# ---- CPUFreq / 热 ----
+CONFIG_ARM_QCOM_CPUFREQ_HW=y
+CONFIG_ARM_QCOM_CPUFREQ_NVMEM=y
+CONFIG_THERMAL=y
+CONFIG_QCOM_SPMI_ADC5=y
+CONFIG_QCOM_SPMI_TEMP_ALARM=y
+
+# ---- 输入（触摸）----
+CONFIG_INPUT=y
+CONFIG_INPUT_TOUCHSCREEN=y
+CONFIG_INPUT_EVDEV=y
+CONFIG_INPUT_UINPUT=y
+# ⚠️ 必须写在这份片段里：`make defconfig` 会把它重置成 n，而我们的 CASDBG_W52..W55
+# 全部打在 drivers/input/touchscreen/stmfts.c 上，一旦这一项丢了，镜像里就完全没有
+# 触摸驱动（strings Image.boot | grep CASW52 = 0），之前的实测全部作废。
+# 依赖：I2C=y（已在上面）、LEDS_CLASS=y（见下方 LED 段）
+CONFIG_TOUCHSCREEN_STMFTS=y
+
+# ---- 文件系统（bring-up 用的最小 initramfs/rootfs 都能挂）----
+CONFIG_EXT4_FS=y
+CONFIG_F2FS_FS=y
+CONFIG_TMPFS=y
+CONFIG_TMPFS_POSIX_ACL=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+
+# ---- 调试设施 ----
+CONFIG_MAGIC_SYSRQ=y
+CONFIG_DEBUG_FS=y
+CONFIG_FRAME_POINTER=y
+CONFIG_KALLSYMS=y
+CONFIG_KALLSYMS_ALL=y
+CONFIG_PANIC_TIMEOUT=10
+CONFIG_PSTORE=y
+CONFIG_PSTORE_RAM=y
+CONFIG_PSTORE_CONSOLE=y
+CONFIG_PSTORE_PMSG=y
+CONFIG_PSTORE_FTRACE=y
+CONFIG_PRINTK_TIME=y
+
+# ---- 后期（M4/M5/P2）预留开关，先编进去避免排查"没编进去" ----
+CONFIG_POWER_SUPPLY=y
+CONFIG_BATTERY_BQ27XXX=y
+CONFIG_NFC_NXP_NCI=y
+CONFIG_NFC_NXP_NCI_I2C=y
+CONFIG_SLIMBUS=y
+CONFIG_SLIM_QCOM_NGD_CTRL=y
+CONFIG_SOUNDWIRE=y
+CONFIG_SOUNDWIRE_QCOM=y
+CONFIG_SND_SOC=y
+CONFIG_SND_SOC_QCOM=y
+CONFIG_SND_SOC_SM8250=y
+CONFIG_SND_SOC_WCD938X=y
+CONFIG_SND_SOC_WSA881X=y
+CONFIG_SND_SOC_LPASS_WSA_MACRO=y
+CONFIG_SND_SOC_LPASS_VA_MACRO=y
+
+# 触摸调试期：把环形缓冲从 128KB 提到 512KB，避免探测行被冲掉
+CONFIG_LOG_BUF_SHIFT=19
+
+# ---- 用户空间（进 Debian/systemd 真系统）----
+# 目标：boot.img 的 ramdisk 里塞 xz squashfs rootfs，loop 挂载 → switch_root → systemd。
+#
+# ① squashfs + xz 解码：rootfs 镜像用 mksquashfs -comp xz（46 MiB，zlib 要 61.7 MiB）。
+#    内核里 XZ_DEC/DECOMPRESS_XZ 已 =y，但 **SQUASHFS_XZ 默认是关的**，不打开会报
+#    "squashfs: Filesystem uses xz compression, unsupported"。XATTR 打开是为了让
+#    systemd 的 security.* xattr 不报错（不带它 squashfs 挂载时 xattr 请求失败）。
+CONFIG_SQUASHFS=y
+CONFIG_SQUASHFS_XZ=y
+CONFIG_SQUASHFS_XATTR=y
+
+# ② 可写根：/ 是只读 squashfs，systemd 需要能写 /etc、/var。
+#    OVERLAY_FS 原是 =m，但 initramfs 里没有 .ko 可加载 → 必须 =y（内建）。
+CONFIG_OVERLAY_FS=y
+
+# ③ loop 设备：把 ramdisk 里的 squashfs 镜像当块设备挂（BLK_DEV_LOOP 已 =y，此处显式固化）
+CONFIG_BLK_DEV_LOOP=y
+
+# ④ systemd 硬需求里本内核唯一缺的两项（都在 init/Kconfig，纯 bool 无依赖）
+#    CGROUP_FREEZER：systemd 用来冻结 cgroup 做快照/重启
+#    PSI            ：systemd 的 memory pressure 监测（v252 起 oomd/systemd-oomd 依赖）
+CONFIG_CGROUP_FREEZER=y
+CONFIG_PSI=y
+
+# ⑤ devtmpfs 自动挂载 + tmpfs（/tmp、overlay 上层）
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_TMPFS_XATTR=y
+
+# ⑥ 内建 UFS/EXT4 已由上方片段给出；这里补 ext4 的 xattr/ACL，systemd 写 /etc 需要
+CONFIG_EXT4_FS_POSIX_ACL=y
+CONFIG_EXT4_FS_SECURITY=y
+
+# ---- ABL 启动约束（不是功能需求，是本机实测的硬约束）----
+# arm64 的 CONFIG_EFI 是 default y（arch/arm64/Kconfig:2064，depends on OF && !CPU_BIG_ENDIAN），
+# 只要跑一次 make defconfig / olddefconfig 就会自己回来，打开后 head.S 首 4 字节变 "MZ"
+# （PE/EFI 头），ABL 直接拒绝启动。所以必须写进片段，而不是靠手工 scripts/config。
+CONFIG_EFI=n
+CONFIG_EFI_STUB=n
+CONFIG_EFI_GENERIC_STUB=n
+# EFI_PARTITION 是 GPT 分区表解析，与 UEFI 固件无关，必须保留（UFS 上就是 GPT）
+CONFIG_EFI_PARTITION=y
